@@ -1,8 +1,8 @@
 /**
  *  LibBoostAsio.cpp
- * 
+ *
  *  Test program to check AMQP functionality based on Boost's asio io_service.
- * 
+ *
  *  @author Gavin Smith <gavin.smith@coralbay.tv>
  *
  *  Compile with g++ -std=c++14 libboostasio.cpp -o boost_test -lpthread -lboost_system -lamqpcpp
@@ -11,10 +11,10 @@
 /**
  *  Dependencies
  */
-#include <boost/asio/io_service.hpp>
-#include <boost/asio/strand.hpp>
-#include <boost/asio/deadline_timer.hpp>
-
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/connect.hpp>
+#include <boost/asio/signal_set.hpp>
 
 #include <amqpcpp.h>
 #include <amqpcpp/libboostasio.h>
@@ -25,32 +25,41 @@
  */
 int main()
 {
+    boost::asio::io_context io_context;
 
-    // access to the boost asio handler
-    // note: we suggest use of 2 threads - normally one is fin (we are simply demonstrating thread safety).
-    boost::asio::io_service service(4);
+    boost::asio::signal_set signal_set{io_context, SIGINT, SIGTERM};
 
-    // handler for libev
-    AMQP::LibBoostAsioHandler handler(service);
-    
+    signal_set.async_wait([&io_context] (const boost::system::error_code& error, int signal_number) {
+        std::cerr << "Got signal " << signal_number << ", terminating..." << std::endl;
+
+        io_context.stop();
+    });
+
+    const AMQP::Address address("amqp://guest:guest@localhost/");
+
+    boost::asio::ip::tcp::resolver resolver(io_context);
+    boost::asio::ip::tcp::resolver::results_type endpoints = resolver.resolve(address.hostname(), address.secure() ? "amqps" : "amqp");
+
+    boost::asio::ip::tcp::socket socket(io_context);
+    boost::asio::connect(socket, endpoints);
+
     // make a connection
-    AMQP::TcpConnection connection(&handler, AMQP::Address("amqp://guest:guest@localhost/"));
-    
+    AMQP::LibBoostAsioConnection connection(std::move(socket), address.login(), address.vhost());
+
     // we need a channel too
-    AMQP::TcpChannel channel(&connection);
-    
+    AMQP::LibBoostAsioChannel channel(&connection);
+
     // create a temporary queue
     channel.declareQueue(AMQP::exclusive).onSuccess([&connection](const std::string &name, uint32_t messagecount, uint32_t consumercount) {
-        
+
         // report the name of the temporary queue
         std::cout << "declared queue " << name << std::endl;
-        
+
         // now we can close the connection
         connection.close();
     });
-    
+
     // run the handler
-    // a t the moment, one will need SIGINT to stop.  In time, should add signal handling through boost API.
-    return service.run();
+    return io_context.run();
 }
 
