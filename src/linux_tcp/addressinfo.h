@@ -12,7 +12,9 @@
  */
 #include <random>
 #include "connectionorder.h"
-
+#ifdef __QNX__
+#include <netinet/in.h>
+#endif /* __QNX__ */
 /**
  *  Include guard
  */
