@@ -1,19 +1,41 @@
-/**
+/*
+ * This software is the product of voluntary contributions, which Copernica BV
+ * distributes alongside with the proprietary code for the sole purpose of
+ * allowing its circulation, and is subject to the same license terms:
+ *
+ * Copyright 2025 Copernica BV
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Specifically, regarding the code contained in this file, Copernica BV
+ * IS NOT INVOLVED IN ANY ACTIVITY BEYOND DISTRIBUTION. IT DOES NOT PROVIDE
+ * TECHNICAL SUPPORT, MAINTENANCE, OR ANY OTHER SERVICES.
+ *
+ *
  *  LibBoostAsio.h
  *
- *  Implementation for the AMQP::TcpHandler for boost::asio. You can use this class 
- *  instead of a AMQP::TcpHandler class, just pass the boost asio service to the 
- *  constructor and you're all set.  See tests/libboostasio.cpp for example.
+ *  Implementation for the AMQP::TcpHandler for boost::asio. You can use this class
+ *  instead of a AMQP::TcpHandler class, just pass the boost asio io_context to the
+ *  constructor and you're all set.  See examples/libboostasio.cpp for an example.
  *
- *  Watch out: this class was not implemented or reviewed by the original author of 
- *  AMQP-CPP. However, we do get a lot of questions and issues from users of this class,
- *  so we cannot guarantee its quality. If you run into such issues too, it might be
- *  better to implement your own handler that interact with boost.
+ *  Watch out: this class was not implemented or reviewed by the original author of
+ *  AMQP-CPP. If you run into some issues, it might be better to implement your own
+ *  handler that interact with boost.
  *
  *
  *  @author Gavin Smith <gavin.smith@coralbay.tv>
+ *  @author Paolo Pastori
  */
-
 
 /**
  *  Include guard
@@ -24,23 +46,18 @@
  *  Dependencies
  */
 #include <memory>
+#include <chrono>
+#include <functional>
+#include <algorithm>
+#include <cassert>
 
 #include <boost/asio/io_context.hpp>
-#include <boost/asio/strand.hpp>
-#include <boost/asio/deadline_timer.hpp>
+#include <boost/asio/io_context_strand.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/posix/stream_descriptor.hpp>
 #include <boost/asio/dispatch.hpp>
-#include <boost/bind/bind.hpp>
-#include <boost/function.hpp>
 
 #include "amqpcpp/linux_tcp.h"
-
-// C++17 has 'weak_from_this()' support.
-#if __cplusplus >= 201701L
-#define PTR_FROM_THIS(T) weak_from_this()
-#else
-#define PTR_FROM_THIS(T) std::weak_ptr<T>(shared_from_this())
-#endif
 
 /**
  *  Set up namespace
@@ -51,30 +68,22 @@ namespace AMQP {
  *  Class definition
  *  @note Because of a limitation on Windows, this will only work on POSIX based systems - see https://github.com/chriskohlhoff/asio/issues/70
  */
-class LibBoostAsioHandler : public virtual TcpHandler
+class LibBoostAsioHandler : public TcpHandler
 {
 protected:
 
     /**
      *  Helper class that wraps a boost io_context socket monitor.
      */
-    class Watcher : public virtual std::enable_shared_from_this<Watcher>
+    class Watcher
     {
     private:
 
         /**
-         *  The boost asio io_context which is responsible for detecting events.
-         *  @var class boost::asio::io_context&
+         *  The boost asio strand.
+         *  @var boost::asio::io_context::strand
          */
-        boost::asio::io_context & _iocontext;
-
-        using strand_weak_ptr = std::weak_ptr<boost::asio::io_context::strand>;
-
-        /**
-         *  The boost asio io_context::strand managed pointer.
-         *  @var class std::shared_ptr<boost::asio::io_context>
-         */
-        strand_weak_ptr _wpstrand;
+        boost::asio::io_context::strand &_strand;
 
         /**
          *  The boost tcp socket.
@@ -84,244 +93,246 @@ protected:
         boost::asio::posix::stream_descriptor _socket;
 
         /**
-         *  The boost asynchronous deadline timer.
-         *  @var class boost::asio::deadline_timer
+         *  The boost asynchronous timer.
+         *
+         *  Used for monitoring of both server connection timeout condition
+         *  (at initial connection stage) and heartbeat (client and server).
+         *  @var boost::asio::steady_timer
          */
-        boost::asio::deadline_timer _timer;
+        boost::asio::steady_timer _timer;
+
+        /**
+         *  AMQP Server connection timeout setting (seconds).
+         *  @var uint16_t
+         */
+        uint16_t _connection_timeout = 0;
+
+        /**
+         *  Timeout after which the connection is no longer considered alive.
+         *  A heartbeat must be sent every _timeout / 2 seconds.
+         *  Value zero means heartbeats are disabled, or not yet negotiated.
+         *  @var uint16_t
+         */
+        uint16_t _timeout = 0;
+
+        using steady_time_point = std::chrono::time_point<std::chrono::steady_clock>;
+
+        /**
+         *  When should we send the next heartbeat?
+         *  @var std::chrono::time_point<std::chrono::steady_clock>
+         */
+        steady_time_point _next;
+
+        /**
+         *  When does the connection expire / was the server idle for too long?
+         *  @var std::chrono::time_point<std::chrono::steady_clock>
+         */
+        steady_time_point _expire;
+
+        /**
+         *  The events for which the socket filedescriptor is actually monitored.
+         *  @var int
+         */
+        int _events = 0;
 
         /**
          *  A boolean that indicates if the watcher is monitoring for read events.
          *  @var _read True if reads are being monitored else false.
          */
-        bool _read{false};
-
-        /**
-         *  A boolean that indicates if the watcher has a pending read event.
-         *  @var _read True if read is pending else false.
-         */
-        bool _read_pending{false};
+        bool _read = false;
 
         /**
          *  A boolean that indicates if the watcher is monitoring for write events.
-         *  @var _read True if writes are being monitored else false.
+         *  @var _write True if writes are being monitored else false.
          */
-        bool _write{false};
+        bool _write = false;
+
+        using boost_errc = boost::system::error_code;
+        using handler_cb = std::function<void(boost_errc)>;
 
         /**
-         *  A boolean that indicates if the watcher has a pending write event.
-         *  @var _read True if read is pending else false.
+         *  Make a generic handler callback.
+         *  @param  mmfn        The wrapping member pointer to be invoked by the handler.
+         *  @param  connection  The connection being watched.
+         *  @param  fd          The file descriptor being watched.
+         *  @return handler_cb
          */
-        bool _write_pending{false};
-
-        using handler_cb = boost::function<void(boost::system::error_code,std::size_t)>;
-        using io_handler = boost::function<void(const boost::system::error_code&, const std::size_t)>;
-        using timer_handler = boost::function<void(boost::system::error_code)>;
-
-        /**
-         * Builds a io handler callback that executes the io callback in a strand.
-         * @param  io_handler  The handler callback to dispatch
-         * @return handler_cb  A function wrapping the execution of the handler function in a io_context::strand.
-         */
-        handler_cb get_dispatch_wrapper(io_handler fn)
+        template <typename M>
+        handler_cb make_handler(M &&mmfn, TcpConnection *const connection, const int fd)
         {
-            const strand_weak_ptr wpstrand = _wpstrand;
-
-            return [fn, wpstrand](const boost::system::error_code &ec, const std::size_t bytes_transferred)
-            {
-                const strand_shared_ptr strand = wpstrand.lock();
-                if (!strand)
+            return
+#if __cplusplus >= 201402L
+                // C++14 lambda has init capture
+                [this, mmfn=std::forward<M>(mmfn), connection, fd] (const boost_errc& ec)
+#else
+                [this, mmfn, connection, fd] (const boost_errc& ec)
+#endif
                 {
-                    fn(boost::system::errc::make_error_code(boost::system::errc::operation_canceled), std::size_t{0});
-                    return;
-                }
-                boost::asio::dispatch(strand->context().get_executor(), boost::bind(fn, ec, bytes_transferred));
-            };
-        }
-
-        /**
-         * Binds and returns a read handler for the io operation.
-         * @param  connection   The connection being watched.
-         * @param  fd           The file descripter being watched.
-         * @return handler callback
-         */
-        handler_cb get_read_handler(TcpConnection *const connection, const int fd)
-        {
-            auto fn = boost::bind(&Watcher::read_handler,
-                                  this,
-                                  boost::placeholders::_1,
-                                  boost::placeholders::_2,
-                                  PTR_FROM_THIS(Watcher),
-                                  connection,
-                                  fd);
-            return get_dispatch_wrapper(fn);
-        }
-
-        /**
-         * Binds and returns a read handler for the io operation.
-         * @param  connection   The connection being watched.
-         * @param  fd           The file descripter being watched.
-         * @return handler callback
-         */
-        handler_cb get_write_handler(TcpConnection *const connection, const int fd)
-        {
-            auto fn = boost::bind(&Watcher::write_handler,
-                                  this,
-                                  boost::placeholders::_1,
-                                  boost::placeholders::_2,
-                                  PTR_FROM_THIS(Watcher),
-                                  connection,
-                                  fd);
-            return get_dispatch_wrapper(fn);
-        }
-
-        /**
-         * Binds and returns a lamba function handler for the io operation.
-         * @param  connection   The connection being watched.
-         * @param  timeout      The file descripter being watched.
-         * @return handler callback
-         */
-        timer_handler get_timer_handler(TcpConnection *const connection, const uint16_t timeout)
-        {
-            const auto fn = boost::bind(&Watcher::timeout_handler,
-                                  this,
-                                  boost::placeholders::_1,
-                                  PTR_FROM_THIS(Watcher),
-                                  connection,
-                                  timeout);
-
-            const strand_weak_ptr wpstrand = _wpstrand;
-
-            return [fn, wpstrand](const boost::system::error_code &ec)
-            {
-                const strand_shared_ptr strand = wpstrand.lock();
-                if (!strand)
-                {
-                    fn(boost::system::errc::make_error_code(boost::system::errc::operation_canceled));
-                    return;
-                }
-                boost::asio::dispatch(strand->context().get_executor(), boost::bind(fn, ec));
-            };
+                    if (ec) {
+                        // upon object destruction, all callbacks are invoked with
+                        // the error code boost::asio::error::operation_aborted,
+                        // but regardless of the error, you should exit immediately
+                        // because "this" is likely to be invalidated.
+                        return;
+                    }
+                    // here, we are guaranteed by design that the "this"
+                    // will not dangle without our intervention
+                    boost::asio::dispatch(this->_strand,
+                        std::bind(std::move(mmfn), this, connection, fd));
+                };
         }
 
         /**
          *  Handler method that is called by boost's io_context when the socket pumps a read event.
-         *  @param  ec          The status of the callback.
-         *  @param  bytes_transferred The number of bytes transferred.
-         *  @param  awpWatcher  A weak pointer to this object.
          *  @param  connection  The connection being watched.
          *  @param  fd          The file descriptor being watched.
-         *  @note   The handler will get called if a read is cancelled.
          */
-        void read_handler(const boost::system::error_code &ec,
-                          const std::size_t bytes_transferred,
-                          const std::weak_ptr<Watcher> awpWatcher,
-                          TcpConnection *const connection,
+        void read_handler(TcpConnection *const connection,
                           const int fd)
         {
-            // Resolve any potential problems with dangling pointers
-            // (remember we are using async).
-            const std::shared_ptr<Watcher> apWatcher = awpWatcher.lock();
-            if (!apWatcher) { return; }
-
-            _read_pending = false;
-
-            if ((!ec || ec == boost::asio::error::would_block) && _read)
+            if (_read)
             {
+                if (_timeout)
+                {
+                    // the server is sending data, update the _expire time
+                    _expire = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(_timeout + (_timeout >> 1) + 1);
+                }
+
                 connection->process(fd, AMQP::readable);
+                // Beware, the library may have triggered the watcher destruction
 
-                _read_pending = true;
-
-                _socket.async_read_some(
-                    boost::asio::null_buffers(),
-                    get_read_handler(connection, fd));
+                // still we need monitoring read?
+                if (_socket.is_open())
+                {
+                    _socket.async_wait(
+                        boost::asio::posix::stream_descriptor::wait_read,
+                        get_read_handler(connection, fd));
+                }
             }
+        }
+        /**
+         *  Make a handler callback to invoke the read_handler method.
+         */
+        handler_cb get_read_handler(TcpConnection *const connection, const int fd)
+        {
+            return make_handler(std::mem_fn(&Watcher::read_handler), connection, fd);
         }
 
         /**
          *  Handler method that is called by boost's io_context when the socket pumps a write event.
-         *  @param  ec          The status of the callback.
-         *  @param  bytes_transferred The number of bytes transferred.
-         *  @param  awpWatcher  A weak pointer to this object.
          *  @param  connection  The connection being watched.
          *  @param  fd          The file descriptor being watched.
-         *  @note   The handler will get called if a write is cancelled.
          */
-        void write_handler(const boost::system::error_code ec,
-                           const std::size_t bytes_transferred,
-                           const std::weak_ptr<Watcher> awpWatcher,
-                           TcpConnection *const connection,
+        void write_handler(TcpConnection *const connection,
                            const int fd)
         {
-            // Resolve any potential problems with dangling pointers
-            // (remember we are using async).
-            const std::shared_ptr<Watcher> apWatcher = awpWatcher.lock();
-            if (!apWatcher) { return; }
-
-            _write_pending = false;
-
-            if ((!ec || ec == boost::asio::error::would_block) && _write)
+            if (_write)
             {
+                if (_timeout)
+                {
+                    // the client is sending data, update the _next time
+                    _next = std::chrono::steady_clock::now() +
+                            std::chrono::seconds((_timeout >> 1) + 1);
+                }
+
                 connection->process(fd, AMQP::writable);
+                // Beware, the library may have triggered the watcher destruction
 
-                _write_pending = true;
-
-                _socket.async_write_some(
-                    boost::asio::null_buffers(),
-                    get_write_handler(connection, fd));
+                // still we need monitoring write?
+                if (_socket.is_open())
+                {
+                    _socket.async_wait(
+                        boost::asio::posix::stream_descriptor::wait_write,
+                        get_write_handler(connection, fd));
+                }
             }
+        }
+        /**
+         *  Make a handler callback to invoke the write_handler method.
+         */
+        handler_cb get_write_handler(TcpConnection *const connection, const int fd)
+        {
+            return make_handler(std::mem_fn(&Watcher::write_handler), connection, fd);
         }
 
         /**
-         *  Callback method that is called by libev when the timer expires
-         *  @param  ec          error code returned from loop
-         *  @param  loop        The loop in which the event was triggered
-         *  @param  connection
-         *  @param  timeout
+         *  Handler method that is called by boost's io_context when the timer expires.
+         *  @param  connection  The connection being watched.
+         *  @param  fd          The file descriptor being watched.
          */
-        void timeout_handler(const boost::system::error_code &ec,
-                     std::weak_ptr<Watcher> awpThis,
-                     TcpConnection *const connection,
-                     const uint16_t timeout)
+        void timer_handler(TcpConnection *const connection,
+                           const int fd)
         {
-            // Resolve any potential problems with dangling pointers
-            // (remember we are using async).
-            const std::shared_ptr<Watcher> apTimer = awpThis.lock();
-            if (!apTimer) { return; }
-
-            if (!ec)
+            if (_socket.is_open())
             {
-                if (connection)
+                steady_time_point now = std::chrono::steady_clock::now();
+
+                if (_timeout == 0)
+                {
+                    // this can happen in three situations:
+                    // 1. a connection timeout,
+                    // 2. user space has overidden onNegotiate to reject heartbeats
+                    // 3. AMQP server does not want heartbeats
+                    // in either case we're no longer going to run further timers.
+
+                    // if we have an initialized connection, user space must have overidden
+                    // the onNegotiate method, so we keep using the connection
+                    if (connection->initialized()) return;
+
+                    // this is a connection timeout, close the connection with immediate effect
+                    return (void) connection->close(true);
+                }
+                else if (now >= _expire)
+                {
+                    // the server was inactive for a too long period of time,
+                    // close the connection with immediate effect
+                    _timeout = 0;
+                    return (void) connection->close(true);
+                }
+                else if (now >= _next)
                 {
                     // send the heartbeat
                     connection->heartbeat();
+
+                    // when we should send out the next one
+                    _next = now + std::chrono::seconds((_timeout >> 1) + 1);
                 }
 
-                // Reschedule the timer for the future:
-                _timer.expires_at(_timer.expires_at() + boost::posix_time::seconds(timeout));
+                // reschedule the timer
+                _timer.expires_at(_next);
 
                 // Posts the timer event
-                _timer.async_wait(get_timer_handler(connection, timeout));
+                _timer.async_wait(get_timer_handler(connection, fd));
             }
+        }
+        /**
+         *  Make a handler callback to invoke the timer_handler method.
+         */
+        handler_cb get_timer_handler(TcpConnection *const connection, const int fd)
+        {
+            return make_handler(std::mem_fn(&Watcher::timer_handler), connection, fd);
         }
 
     public:
+
         /**
-         *  Constructor- initialises the watcher and assigns the filedescriptor to
+         *  Constructor - initialises the watcher and assigns the filedescriptor to
          *  a boost socket for monitoring.
-         *  @param  io_context      The boost io_context
-         *  @param  wpstrand        A weak pointer to a io_context::strand instance.
-         *  @param  fd              The filedescriptor being watched
+         *  @param  io_context           The boost io_context
+         *  @param  strand               The boost asio strand
+         *  @param  fd                   The filedescriptor being watched
+         *  @param  connection_timeout   The AMQP server connection timeout
          */
         Watcher(boost::asio::io_context &io_context,
-                const strand_weak_ptr wpstrand,
-                const int fd) :
-            _iocontext(io_context),
-            _wpstrand(wpstrand),
-            _socket(io_context),
-            _timer(io_context)
+                boost::asio::io_context::strand &strand,
+                const int fd,
+                uint16_t connection_timeout) :
+            _strand(strand),
+            _socket(io_context, fd),
+            _timer(io_context),
+            _connection_timeout(connection_timeout)
         {
-            _socket.assign(fd);
-
             _socket.non_blocking(true);
         }
 
@@ -334,64 +345,105 @@ protected:
         Watcher(const Watcher &that) = delete;
 
         /**
-         *  Destructor
+         *  Destructors
          */
-        ~Watcher()
+        void close()
         {
-            _read = false;
-            _write = false;
+            // release ownership of filedescriptor and cancel pending io callbacks
             _socket.release();
+            // cancel any pending timer callback
             stop_timer();
         }
 
+        ~Watcher() { close(); }
+
         /**
-         *  Change the events for which the filedescriptor is monitored
-         *  @param  events
+         *  Set the events for which the filedescriptor is monitored
+         *  @param  connection  The connection being watched.
+         *  @param  fd          The file descripter being watched.
+         *  @param  events      The events to monitor (readable, writable or both)
          */
-        void events(TcpConnection *connection, int fd, int events)
+        void set_event_mask(TcpConnection *const connection, int fd, int events)
         {
-            // 1. Handle reads?
-            _read = ((events & AMQP::readable) != 0);
-
-            // Read requsted but no read pending?
-            if (_read && !_read_pending)
+            if (events != _events)
             {
-                _read_pending = true;
+                // cancel pending io callback
+                _socket.cancel();
 
-                _socket.async_read_some(
-                    boost::asio::null_buffers(),
-                    get_read_handler(connection, fd));
-            }
+                // handle reads?
+                _read = ((events & AMQP::readable) != 0);
 
-            // 2. Handle writes?
-            _write = ((events & AMQP::writable) != 0);
+                if (_read)
+                {
+                    _socket.async_wait(
+                        boost::asio::posix::stream_descriptor::wait_read,
+                        get_read_handler(connection, fd));
+                }
 
-            // Write requested but no write pending?
-            if (_write && !_write_pending)
-            {
-                _write_pending = true;
+                // handle writes?
+                _write = ((events & AMQP::writable) != 0);
 
-                _socket.async_write_some(
-                    boost::asio::null_buffers(),
-                    get_write_handler(connection, fd));
+                if (_write)
+                {
+                    _socket.async_wait(
+                        boost::asio::posix::stream_descriptor::wait_write,
+                        get_write_handler(connection, fd));
+                }
+
+                // remember current events
+                _events = events;
             }
         }
 
         /**
-         *  Change the expire time
-         *  @param  connection
-         *  @param  timeout
+         *  Apply AMQP server connection timeout watching.
+         *  @param  connection  The connection being watched.
+         *  @param  fd          The file descripter being watched.
          */
-        void set_timer(TcpConnection *connection, uint16_t timeout)
+        void apply_connection_timeout(TcpConnection *const connection, const int fd)
+        {
+            if (_connection_timeout && !_timeout)
+            {
+                // schedule the timer
+                _timer.expires_after(std::chrono::seconds(_connection_timeout));
+
+                // Posts the timer event
+                _timer.async_wait(get_timer_handler(connection, fd));
+            }
+        }
+
+        /**
+         *  Configure the heartbeat interval to use
+         *  @param timeout      The timeout value (seconds, 0 to disable heartbeat monitor.)
+         */
+        void set_heartbeat(uint16_t timeout)
+        {
+            _timeout = timeout;
+        }
+
+        /**
+         *  Schedule the timer
+         *  @param  connection  The connection being watched.
+         *  @param  fd          The file descripter being watched.
+         */
+        void set_timer(TcpConnection *const connection, const int fd)
         {
             // stop timer in case it was already set
             stop_timer();
 
-            // Reschedule the timer for the future:
-            _timer.expires_from_now(boost::posix_time::seconds(timeout));
+            if (_timeout)
+            {
+                // when we should send out the next heartbeat
+                _next = std::chrono::steady_clock::now() + std::chrono::seconds((_timeout >> 1) + 1);
+                // by when we should expect some server activity
+                _expire = _next + std::chrono::seconds(_timeout);
 
-            // Posts the timer event
-            _timer.async_wait(get_timer_handler(connection, timeout));
+                // schedule the timer
+                _timer.expires_at(_next);
+
+                // Posts the timer event
+                _timer.async_wait(get_timer_handler(connection, fd));
+            }
         }
 
         /**
@@ -410,19 +462,23 @@ protected:
      */
     boost::asio::io_context & _iocontext;
 
-    using strand_shared_ptr = std::shared_ptr<boost::asio::io_context::strand>;
+    /**
+     *  The boost asio strand.
+     *  @var boost::asio::io_context::strand
+     */
+    boost::asio::io_context::strand _strand;
 
     /**
-     *  The boost asio io_context::strand managed pointer.
-     *  @var class std::shared_ptr<boost::asio::io_context>
+     *  Active I/O watchers, indexed by their filedescriptor.
+     *  @var std::map<int, Watcher>
      */
-    strand_shared_ptr _strand;
+    std::map<int, std::unique_ptr<Watcher>> _watchers;
 
     /**
-     *  All I/O watchers that are active, indexed by their filedescriptor
-     *  @var std::map<int,Watcher>
+     *  AMQP Server connection timeout setting (seconds).
+     *  @var uint16_t
      */
-    std::map<int, std::shared_ptr<Watcher> > _watchers;
+    uint16_t _connection_timeout;
 
     /**
      *  Method that is called by AMQP-CPP to register a filedescriptor for readability or writability
@@ -440,73 +496,119 @@ protected:
         // was it found?
         if (iter == _watchers.end())
         {
-            // we did not yet have this watcher - but that is ok if no filedescriptor was registered
-            if (flags == 0){ return; }
+            // a new watcher is required
 
-            // construct a new pair (watcher/timer), and put it in the map
-            const std::shared_ptr<Watcher> apWatcher =
-                std::make_shared<Watcher>(_iocontext, _strand, fd);
+            // should have some flags, unless there was an early release
+            if (flags == 0) return;
 
-            _watchers[fd] = apWatcher;
+            // construct a new watcher, and register as active
+            _watchers[fd] =
+#if __cplusplus >= 201402L
+            // C++14 has make_unique(
+                std::make_unique<Watcher>(_iocontext, _strand, fd, _connection_timeout);
+#else
+                std::unique_ptr<Watcher>(new Watcher(_iocontext, _strand, fd, _connection_timeout));
+#endif
+
+            auto &upwatcher = _watchers[fd];
+
+            // apply server connection timeout monitor
+            upwatcher->apply_connection_timeout(connection, fd);
 
             // explicitly set the events to monitor
-            apWatcher->events(connection, fd, flags);
+            upwatcher->set_event_mask(connection, fd, flags);
         }
         else if (flags == 0)
         {
-            // the watcher does already exist, but we no longer have to watch this watcher
+            // the watcher does not need anymore, unregister
             _watchers.erase(iter);
         }
         else
         {
-            // Change the events on which to act.
-            iter->second->events(connection,fd,flags);
+            // reconfigure the events to monitor
+            iter->second->set_event_mask(connection, fd, flags);
         }
     }
 
 protected:
+
     /**
-     *  Method that is called when the heartbeat frequency is negotiated between the server and the client.
-     *  @param  connection      The connection that suggested a heartbeat interval
-     *  @param  interval        The suggested interval from the server
-     *  @return uint16_t        The interval to use
+     *  Method that is called when the heartbeat frequency is negotiated.
+     *  @param  connection      The connection that suggested a heartbeat timeout
+     *  @param  timeout         The suggested timeout from the server (seconds)
+     *  @return uint16_t        The timeout to use
      */
-    virtual uint16_t onNegotiate(TcpConnection *connection, uint16_t interval) override
+    uint16_t onNegotiate(TcpConnection *connection, uint16_t timeout) override
     {
         // skip if no heartbeats are needed
-        if (interval == 0) return 0;
+        if (timeout == 0) return 0;
 
-        const auto fd = connection->fileno();
+        const int fd = connection->fileno();
 
         auto iter = _watchers.find(fd);
-        if (iter == _watchers.end()) return 0;
+        assert(iter != _watchers.end()); // a watcher must exist when negotiating the heartbeat
 
-        // set the timer
-        iter->second->set_timer(connection, interval);
+        // apply heartbeat monitor
+        iter->second->set_heartbeat(timeout);
+        iter->second->set_timer(connection, fd);
 
-        // we agree with the interval
-        return interval;
+        // we agree with the timeout
+        return timeout;
+    }
+
+    /**
+     *  Stop handling connection(s).
+     *
+     *  Note that you cannot continue using the connection(s) after calling
+     *  this method.
+     *  @param  connection  The TcpConnection to release (all by default).
+     *  @return bool        If there was a release.
+     */
+    bool release(const TcpConnection *connection = nullptr)
+    {
+        if (connection == nullptr)
+        {
+            // close all watchers
+            for (auto &wp : _watchers) wp.second->close();
+            auto b = _watchers.begin();
+            return b != _watchers.erase(b, _watchers.end());
+        }
+        else
+        {
+            int fd = connection->fileno();
+            // is the connection already closed?
+            if (fd != -1) {
+                // close matching watcher
+                auto iter = _watchers.find(fd);
+                if (iter != _watchers.end())
+                {
+                    iter->second->close();
+                    _watchers.erase(iter);
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
 public:
 
     /**
      *  Handler cannot be default constructed.
-     *
-     *  @param  that    The object to not move or copy
      */
     LibBoostAsioHandler() = delete;
 
     /**
      *  Constructor
-     *  @param  io_context    The boost io_context to wrap
+     *  @param  io_context          The boost io_context to wrap
+     *  @param  connection_timeout  The AMQP server connection timeout (seconds)
      */
-    explicit LibBoostAsioHandler(boost::asio::io_context &io_context) :
+    explicit LibBoostAsioHandler(boost::asio::io_context &io_context,
+                                 uint16_t connection_timeout = 60) :
         _iocontext(io_context),
-        _strand(std::make_shared<boost::asio::io_context::strand>(_iocontext))
-        //_timer(std::make_shared<Timer>(_iocontext,_strand))
+        _strand(io_context),
+        _connection_timeout(connection_timeout)
     {
-
     }
 
     /**
@@ -529,11 +631,82 @@ public:
     /**
      *  Destructor
      */
-    ~LibBoostAsioHandler() override = default;
+    ~LibBoostAsioHandler() override
+    {
+        release();
+    }
 };
-
 
 /**
  *  End of namespace
  */
 }
+/*
+ * [1] Regarding the peculiarities of this handler.
+ *     ============================================
+ *
+ * To avoid confusion here I use the term callback to refer to the completion
+ * handler of boost asio, while I speak of handler with reference to the
+ * LibBoostAsioHandler.
+ *
+ * This handler is inspired by the others that preceded it (i.e. LibEvHandler,
+ * LibEventHandler, LibUvHandler), but the strategy used to monitor the socket
+ * filedescriptor is completely different.  While other handlers rely on calls
+ * like select/poll or similar to be woken up when a filedescriptor becomes
+ * readable/writable, this one uses boost asio's async_wait.
+ *
+ * Since callbacks queued in the execution context are not automatically
+ * requeued once executed, additional work is required to continue monitoring
+ * the socket's readability/writableness.  This is not necessary with the other
+ * approaches, furthermore with select/poll/etc it is the operating system that
+ * checks multiple conditions *simultaneously*, whereas here we are also forced
+ * to manage readable and writeable conditions separately.
+ *
+ * It is therefore essential that when the library requires monitoring a file
+ * descriptor being read, there is always a callback queued in the execution
+ * context (or executing) that takes care of it.  This condition is signaled by
+ * the _read flag of the Watcher which takes care of the relative
+ * filedescriptor.  The same goes for writing.
+ *
+ * Probably even more importantly, this callback must not only be there but
+ * also be UNIQUE.  In the past, this handler had many problems related to the
+ * simultaneous existence of multiple callbacks monitoring the same condition
+ * on the same filedescriptor.  Typically this happened with TLS connections.
+ *
+ * However, there are also cases where a single callback causes problems,
+ * because it simply shouldn't exist.  To understand these cases, consider that
+ * the boost reactor doesn't terminate execution if there are queued callbacks.
+ * In short, io_context::run() doesn't return unless we clear all callbacks.
+ * Under these conditions, a program refuses to terminate and hangs.
+ *
+ * So it's important to make sure we clear out all callbacks as soon as
+ * they're no longer needed.
+ *
+ * Ensuring that there aren't too many callbacks is definitely the handler's
+ * responsibility.  But deleting them all at the end may in some cases require
+ * the cooperation of the handler's user, at this purpose see the handler's
+ * release method.
+ *
+ *
+ * [2] About LibBoostAsio and thread safety.
+ *     =====================================
+ *
+ * AMQP-CPP is not thread safe, we cannot repeat this too many times.
+ *
+ * But I think we should definitely give credit to Gavin Smith, the original
+ * author of this handler, for the intuition that with the help of the boost
+ * reactor it could get pretty close.  The reactor ensures that queued
+ * callbacks are executed exclusively by threads that are running the context
+ * (io_context::run()) and the io_context::strand ensures that each callback
+ * is executed sequentially and every other thread in the pool sees its effects.
+ *
+ * So boost magically makes AMQP-CPP thread safe?
+ *
+ * IF ALL THE THREADS INVOLVED ARE RUNNING THE CONTEXT THEN ALL THE CALLS TO
+ * AMQP-CPP ORIGINATE FROM CALLBACKS AND THEREFORE THERE ARE NO PROBLEMS
+ *                                   BUT
+ * IF A THREAD INTERACTS WITH THE LIBRARY WITHOUT GOING THROUGH THE REACTOR
+ * (for example it directly invoke publish) THEN EXPECT AN INDETERMINATE
+ * BEHAVIOR.
+ *                                                             Paolo
+ */
