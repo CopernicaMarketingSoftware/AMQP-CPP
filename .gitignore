@@ -18,3 +18,5 @@
 .atom-build.cson
 .atom-dbg.cson
 /bin
+
+MODULE.bazel.lock
